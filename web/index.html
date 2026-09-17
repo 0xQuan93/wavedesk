@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>WaveDesk</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body><main>
+<header><div><p class="eyebrow">MUSIC IN MOTION</p><h1>WaveDesk<span class="dot">●</span></h1></div><button id="refresh" title="Refresh feed">Refresh</button></header>
+<p class="intro">Your little window into WaveWarZ.</p>
+<section aria-label="Market prices" class="markets"><div id="prices">Loading market prices…</div><details><summary>Find a coin</summary><form id="search"><label for="query">Coin name or symbol</label><div class="search"><input id="query" minlength="2" maxlength="60" required placeholder="e.g. Solana"><button>Find</button></div></form><div id="coins" aria-live="polite"></div><p id="quote"></p></details></section>
+<nav aria-label="Views"><button class="active" data-view="battles" aria-pressed="true">Battles</button><button data-view="events" aria-pressed="false">Events</button><button data-view="recap" aria-pressed="false">Local recap</button></nav>
+<p id="status" role="status">Connecting to your local desk…</p>
+<section id="battles" aria-label="Latest battles"></section><section id="events" aria-label="Latest events" hidden></section>
+<section id="recap" hidden><h2>A moment to catch up.</h2><p class="muted">An optional local Ollama model summarizes the latest six battles and three events. Review the draft against the feed.</p><button id="generate">Make a recap</button><p id="recap-status" role="status"></p><p id="recap-text"></p><div id="drafts"></div></section>
+<footer><a href="https://wavewarz.info" target="_blank" rel="noopener noreferrer">Visit WaveWarZ ↗</a><span>Public data · local desk</span></footer>
+</main></body></html>

@@ -1,0 +1,22 @@
+# Local API
+
+Default base URL: `http://127.0.0.1:8992`. A different `--port` changes the base URL. Requests must use the expected Host and, when present, matching Origin. This API is for local adapters, not public hosting.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/` | Browser interface |
+| GET | `/index.html`, `/app.js`, `/style.css` | Bundled browser interface assets |
+| GET | `/health` | Server health and configuration information |
+| GET | `/wave` | Normalized public battle/event feed and optional artist match |
+| GET | `/prices?ids=solana,ethereum` | Cached USD prices, 24-hour changes and source update times |
+| GET | `/search?q=solana` | Bounded CoinGecko search results |
+| GET | `/summary` | Current recap state and, when ready, text and manual X drafts |
+| POST | `/summary` | Request on-demand local recap generation; returns HTTP 202 |
+
+`POST /summary` does not publish anything. Poll `GET /summary` until `status` is `ready` or `error`; `idle` means no generation has started, and `running` means work is still in progress. Repeated requests while generation is running do not start parallel recaps.
+
+The `/wave` response includes `battles`, `events`, `profile`, `handle`, `profileNote`, timestamps, `stale`, and upstream `errors`. Prices return a cache envelope with `data`, `fetchedAt`, `stale`, and `error`; a successful local HTTP response does not imply fresh upstream data. Search returns `coins` and `error`.
+
+Cache intervals are approximately 60 seconds for battles/events, 120 seconds for prices, and 300 seconds for artists/search. Last known data may remain available after an upstream failure. Render the stale/error state and source timestamp alongside it.
+
+The optional recap engine uses Ollama's local `/api/chat` endpoint at port 11434. Feed and price requests use public WaveWarZ and CoinGecko APIs. No authentication keys or private local services are needed. Consult `server.py` for the exact response shape when implementing an adapter; preserve errors and unknown results rather than replacing them with invented values.

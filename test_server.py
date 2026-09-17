@@ -1,0 +1,179 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import threading
+import tempfile
+import unittest
+from unittest.mock import patch
+import urllib.request
+import urllib.error
+import server
+
+class WaveTests(unittest.TestCase):
+    def setUp(self):
+        server.CACHE.clear()
+
+    def test_null_winner_never_inferred_from_pool(self):
+        row = {'artist1': {'name': 'A', 'poolSol': 100}, 'artist2': {'name': 'B', 'poolSol': 1},
+               'winnerSide': None, 'winnerDecided': True, 'type': 'quick'}
+        result = server.battle(row)
+        self.assertEqual(result['result'], 'No winner recorded')
+        self.assertEqual(result['label'], 'Songs')
+        row['winnerSide'] = 'artist2'
+        self.assertEqual(server.battle(row)['result'], 'Winner: B')
+        self.assertEqual(server.battle(row, True)['label'], 'Event')
+
+    def test_cache_retains_data_and_marks_failure_stale(self):
+        with patch.object(server, 'fetch', return_value={'usd': 1}) as fetch:
+            first = server.cached('example')
+            server.cached('example')
+            self.assertEqual(fetch.call_count, 1)
+        server.CACHE['example']['attempt'] -= 100
+        with patch.object(server, 'fetch', side_effect=TimeoutError('offline')) as fetch:
+            failed = server.cached('example')
+            server.cached('example')
+            self.assertEqual(fetch.call_count, 1)
+        self.assertTrue(failed['stale'])
+        self.assertEqual(failed['data'], first['data'])
+        self.assertEqual(failed['fetchedAt'], first['fetchedAt'])
+
+    def test_summary_failure_releases_lock(self):
+        server.SUMMARY_LOCK.acquire()
+        with patch.object(server, 'wave', return_value={'battles': []}):
+            server.summary_worker()
+        self.assertEqual(server.SUMMARY['status'], 'error')
+        self.assertFalse(server.SUMMARY_LOCK.locked())
+
+    def test_cli_configuration(self):
+        args = server.parse_args(['--port', '9123', '--handle', '@Artist', '--model', 'custom'])
+        self.assertEqual((args.port, args.handle, args.model), (9123, 'Artist', 'custom'))
+        self.assertEqual(server.parse_args([]).handle, '')
+        for argv in (['--port', '0'], ['--handle', 'bad handle'], ['--model', '']):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                server.parse_args(argv)
+
+    def test_diagnostics_do_not_contact_network(self):
+        with patch.object(server, 'fetch', side_effect=AssertionError('network')), \
+             patch.object(server, 'ThreadingHTTPServer', side_effect=AssertionError('socket')), \
+             patch.object(server, 'local_recap', side_effect=AssertionError('AI')), \
+             patch.object(server, 'PORT', server.PORT), patch.object(server, 'HANDLE', ''), \
+             patch.object(server, 'MODEL', server.MODEL), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('index.html', 'app.js', 'style.css'):
+                (root / name).write_text('asset')
+            output = io.StringIO()
+            with patch.object(server, 'WEB_ROOT', root), contextlib.redirect_stdout(output):
+                self.assertEqual(server.main(['--check']), 0)
+            self.assertEqual(json.loads(output.getvalue())['network'], 'not contacted')
+
+    def test_local_ai_failure_is_optional_and_clear(self):
+        with patch.object(server.urllib.request, 'build_opener') as opener:
+            opener.return_value.open.side_effect = OSError('offline')
+            with self.assertRaisesRegex(ValueError, 'feed and prices still work'):
+                server.local_recap({'model': 'test'})
+
+    def test_profile_does_not_guess_from_partial_handle(self):
+        def fake(url, ttl):
+            return {'data': {'artists': [{'name':'0xQuanFan'}]}, 'fetchedAt': None, 'stale': False, 'error': ''}
+        with patch.object(server, 'cached', side_effect=fake), patch.object(server, 'HANDLE', '0xQuan'):
+            self.assertIsNone(server.wave()['profile'])
+
+    def test_profile_is_opt_in_and_exact(self):
+        def fake(url, ttl):
+            return {'data': {'artists': [{'name': 'Artist', 'twitterHandle': '@Artist'}]},
+                    'fetchedAt': None, 'stale': False, 'error': ''}
+        with patch.object(server, 'cached', side_effect=fake):
+            with patch.object(server, 'HANDLE', ''):
+                self.assertIsNone(server.wave()['profile'])
+            with patch.object(server, 'HANDLE', 'artist'):
+                self.assertEqual(server.wave()['profile']['name'], 'Artist')
+
+    def test_summary_uses_configured_local_model_and_creates_drafts(self):
+        facts = {'battles': [{'title': 'Song vs Other', 'result': 'Winner: Song', 'handles': ['@Artist']}],
+                 'events': [], 'fetchedAt': 'today', 'updatedAt': 'today', 'stale': True}
+        server.SUMMARY_LOCK.acquire()
+        with patch.object(server, 'wave', return_value=facts), \
+             patch.object(server, 'MODEL', 'configured-model'), \
+             patch.object(server, 'local_recap', return_value={'message': {'content': 'Cached result: @Artist wins.'}}) as recap:
+            server.summary_worker()
+        self.assertEqual(recap.call_args.args[0]['model'], 'configured-model')
+        self.assertTrue(server.SUMMARY['sources']['stale'])
+        self.assertEqual(server.SUMMARY['status'], 'ready')
+        self.assertTrue(server.SUMMARY['drafts'])
+        self.assertFalse(server.SUMMARY_LOCK.locked())
+
+    def test_coin_id_cannot_be_a_url(self):
+        with self.assertRaises(ValueError):
+            server.prices('http://localhost/')
+
+    def test_handles_require_valid_source_and_exact_wallet(self):
+        self.assertEqual(server.x_handle('https://x.com/Artist_1'), '@Artist_1')
+        self.assertIsNone(server.x_handle('Artist One @Other'))
+        self.assertIsNone(server.x_handle('https://evil.example/Artist'))
+        handles = server.artist_handles([{'wallet':'one', 'twitterHandle':'Artist'},
+                                         {'wallet':'two', 'twitterHandle':'First'},
+                                         {'wallet':'two', 'twitterHandle':'Conflicting'}])
+        self.assertNotIn('two', handles)
+        row = {'artist1': {'name':'Song', 'wallet':'one'}, 'artist2': {'name':'Other', 'wallet':'unknown'}, 'type':'quick'}
+        result = server.battle(row, handles=handles)
+        self.assertEqual(result['handles'], ['@Artist'])
+        self.assertIn('Song (@Artist)', result['title'])
+
+    def test_summary_tags_are_source_backed_and_missing_tags_added(self):
+        facts = {'battles':[{'handles':['@RealArtist','@Second']}], 'events':[]}
+        text = server.tag_summary('@realartist wins. @Invented cheers.', facts)
+        self.assertIn('@RealArtist', text)
+        self.assertIn('@Second', text)
+        self.assertNotIn('@Invented', text)
+
+    def test_x_drafts_fit_and_roundtrip_unicode_and_mentions(self):
+        content = ('WaveWarZ @RealArtist & music 🎵 漢字 ' * 30).strip()
+        drafts = server.x_drafts(content)
+        self.assertGreater(len(drafts), 1)
+        for draft in drafts:
+            self.assertEqual(urllib.parse.urlsplit(draft['url']).path, '/intent/tweet')
+            self.assertLessEqual(sum(1 if ord(c)<128 else 2 for c in draft['text']), 280)
+            self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlsplit(draft['url']).query)['text'][0], draft['text'])
+        restored = ' '.join(server.re.sub(r'^\(\d+/\d+\) ', '', d['text']) for d in drafts)
+        self.assertEqual(restored, content)
+
+    def test_http_origin_and_post_protection(self):
+        httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        base = 'http://127.0.0.1:' + str(httpd.server_port)
+        try:
+            with urllib.request.urlopen(base + '/health') as res:
+                self.assertEqual(json.load(res)['port'], httpd.server_port)
+            for headers in ({'Origin': 'https://evil.example'}, {'Host': 'evil.example'},
+                            {'Sec-Fetch-Site': 'cross-site'}, {'Sec-Fetch-Site': 'same-site'}):
+                for method in ('GET', 'POST'):
+                    req = urllib.request.Request(base + '/summary', method=method, headers=headers)
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        urllib.request.urlopen(req)
+                    self.assertEqual(error.exception.code, 403)
+                    error.exception.close()
+            with patch.object(server, 'start_summary', return_value={'status': 'running'}):
+                for headers in ({'Origin': base}, {}):
+                    req = urllib.request.Request(base + '/summary', data=b'', headers=headers)
+                    with urllib.request.urlopen(req) as res:
+                        self.assertEqual(res.status, 202)
+            with tempfile.TemporaryDirectory() as tmp, patch.object(server, 'WEB_ROOT', Path(tmp)):
+                for name, mime in (('index.html', 'text/html'), ('app.js', 'text/javascript'), ('style.css', 'text/css')):
+                    Path(tmp, name).write_text('test asset')
+                    with urllib.request.urlopen(base + '/' + name) as res:
+                        self.assertEqual(res.headers.get_content_type(), mime)
+                        self.assertEqual(res.read(), b'test asset')
+                for path in ('/server.py', '/../server.py', '/%2e%2e/server.py', '/web/index.html'):
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        urllib.request.urlopen(base + path)
+                    self.assertEqual(error.exception.code, 404)
+                    error.exception.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join()
+
+if __name__ == '__main__':
+    unittest.main()
