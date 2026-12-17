@@ -35,8 +35,78 @@ class WaveTests(unittest.TestCase):
             server.cached('example')
             self.assertEqual(fetch.call_count, 1)
         self.assertTrue(failed['stale'])
+        self.assertEqual(failed['error'], 'Upstream timed out')
         self.assertEqual(failed['data'], first['data'])
         self.assertEqual(failed['fetchedAt'], first['fetchedAt'])
+
+    def test_upstream_errors_are_classified(self):
+        cases = (
+            (TimeoutError(), 'Upstream timed out'),
+            (urllib.error.URLError(TimeoutError()), 'Upstream timed out'),
+            (urllib.error.URLError('Connection refused'), 'Upstream unreachable'),
+            (urllib.error.HTTPError('https://example', 429, 'Too Many', {}, None),
+             'Upstream rate-limited (HTTP 429)'),
+            (urllib.error.HTTPError('https://example', 503, 'Unavailable', {}, None),
+             'Upstream server error (HTTP 503)'),
+            (urllib.error.HTTPError('https://example', 404, 'Missing', {}, None),
+             'Upstream rejected request (HTTP 404)'),
+            (json.JSONDecodeError('Expecting value', '', 0), 'Upstream returned invalid JSON'),
+            (ValueError('Response too large'), 'Response too large'),
+        )
+        for exc, message in cases:
+            self.assertEqual(server.upstream_error(exc), message)
+
+    def test_cache_retries_sooner_after_failure(self):
+        with patch.object(server, 'fetch', side_effect=TimeoutError('offline')) as fetch:
+            empty = server.cached('cold', ttl=60, failure_ttl=15)
+            self.assertTrue(empty['stale'])
+            self.assertEqual(empty['data'], {})
+            self.assertEqual(empty['error'], 'Upstream timed out')
+            server.cached('cold', ttl=60, failure_ttl=15)
+            self.assertEqual(fetch.call_count, 1)
+            server.CACHE['cold']['attempt'] -= 16
+            server.cached('cold', ttl=60, failure_ttl=15)
+            self.assertEqual(fetch.call_count, 2)
+        with patch.object(server, 'fetch', return_value={'ok': True}) as fetch:
+            server.CACHE['cold']['attempt'] -= 16
+            recovered = server.cached('cold', ttl=60, failure_ttl=15)
+            self.assertFalse(recovered['stale'])
+            self.assertEqual(recovered['error'], '')
+            self.assertEqual(fetch.call_count, 1)
+            # Successful hit still holds for the full success TTL.
+            server.CACHE['cold']['attempt'] -= 16
+            server.cached('cold', ttl=60, failure_ttl=15)
+            self.assertEqual(fetch.call_count, 1)
+
+    def test_search_and_prices_preserve_stale_envelope(self):
+        coin = {'id': 'bitcoin', 'name': 'Bitcoin', 'symbol': 'btc', 'market_cap_rank': 1}
+        with patch.object(server, 'fetch', return_value={'coins': [coin]}):
+            first = server.search('bitcoin')
+        self.assertFalse(first['stale'])
+        self.assertEqual(first['coins'][0]['id'], 'bitcoin')
+        key = next(iter(server.CACHE))
+        server.CACHE[key]['attempt'] -= 400
+        with patch.object(server, 'fetch', side_effect=urllib.error.URLError('offline')):
+            stale = server.search('bitcoin')
+        self.assertTrue(stale['stale'])
+        self.assertEqual(stale['error'], 'Upstream unreachable')
+        self.assertEqual(stale['coins'][0]['id'], 'bitcoin')
+        self.assertEqual(stale['fetchedAt'], first['fetchedAt'])
+        with patch.object(server, 'fetch', side_effect=urllib.error.HTTPError(
+                'https://example', 429, 'Too Many', {}, None)):
+            prices = server.prices('solana,ethereum')
+        self.assertTrue(prices['stale'])
+        self.assertEqual(prices['error'], 'Upstream rate-limited (HTTP 429)')
+        self.assertEqual(prices['data'], {})
+
+    def test_wave_surfaces_classified_upstream_errors(self):
+        def fake(url, ttl=60, failure_ttl=15):
+            return {'data': {}, 'fetchedAt': None, 'stale': True, 'error': 'Upstream unreachable'}
+        with patch.object(server, 'cached', side_effect=fake):
+            payload = server.wave()
+        self.assertTrue(payload['stale'])
+        self.assertEqual(payload['battles'], [])
+        self.assertEqual(payload['errors']['feed'], 'Upstream unreachable')
 
     def test_summary_failure_releases_lock(self):
         server.SUMMARY_LOCK.acquire()

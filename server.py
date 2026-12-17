@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -30,6 +31,29 @@ SUMMARY = {'status': 'idle', 'text': '', 'error': ''}
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
+def upstream_error(exc):
+    """Turn urllib/JSON failures into short, honest messages for cache/UI."""
+    if isinstance(exc, TimeoutError):
+        return 'Upstream timed out'
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 429:
+            return 'Upstream rate-limited (HTTP 429)'
+        if 500 <= exc.code <= 599:
+            return f'Upstream server error (HTTP {exc.code})'
+        return f'Upstream rejected request (HTTP {exc.code})'
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        text = str(reason).lower() if reason is not None else ''
+        if isinstance(reason, TimeoutError) or 'timed out' in text or 'timeout' in text:
+            return 'Upstream timed out'
+        return 'Upstream unreachable'
+    if isinstance(exc, json.JSONDecodeError):
+        return 'Upstream returned invalid JSON'
+    if isinstance(exc, ValueError):
+        return str(exc)[:180]
+    text = str(exc).strip() or type(exc).__name__
+    return text[:180]
+
 def fetch(url, data=None, timeout=20):
     headers = {'User-Agent': 'WaveDesk/1.0', 'Accept': 'application/json'}
     if data is not None:
@@ -44,19 +68,23 @@ def fetch(url, data=None, timeout=20):
         raise ValueError('Unexpected API response')
     return value
 
-def cached(url, ttl=60):
+def cached(url, ttl=60, failure_ttl=15):
     # Serialize cache fills so multiple monitors never multiply upstream polling.
+    # Successful hits hold for ttl; failed attempts retry sooner (failure_ttl) while
+    # still serving any last-known payload marked stale.
     with FETCH_LOCK:
         stamp = time.monotonic()
         hit = CACHE.get(url)
-        if hit and stamp - hit['attempt'] < ttl:
-            return copy.deepcopy(hit['value'])
+        if hit:
+            hold = failure_ttl if hit['value'].get('error') else ttl
+            if stamp - hit['attempt'] < hold:
+                return copy.deepcopy(hit['value'])
         try:
             data = fetch(url)
             result = {'data': data, 'fetchedAt': now(), 'stale': False, 'error': ''}
         except Exception as exc:
             result = copy.deepcopy(hit['value']) if hit else {'data': {}, 'fetchedAt': None}
-            result.update(stale=True, error=str(exc)[:180])
+            result.update(stale=True, error=upstream_error(exc))
         if len(CACHE) >= 64 and url not in CACHE:
             CACHE.pop(next(iter(CACHE)))
         CACHE[url] = {'attempt': time.monotonic(), 'value': result}
@@ -123,10 +151,11 @@ def prices(ids='solana,ethereum'):
 def search(query):
     query = query.strip()[:60]
     if len(query) < 2:
-        return {'coins': [], 'error': ''}
+        return {'coins': [], 'error': '', 'stale': False, 'fetchedAt': None}
     result = cached(GECKO + 'search?' + urllib.parse.urlencode({'query': query}), 300)
     return {'coins': [{k: c.get(k) for k in ('id', 'name', 'symbol', 'market_cap_rank')}
-                      for c in result['data'].get('coins', [])[:7]], 'error': result['error']}
+                      for c in result['data'].get('coins', [])[:7]],
+            'error': result['error'], 'stale': result['stale'], 'fetchedAt': result['fetchedAt']}
 
 def tag_summary(content, facts):
     handles = {}
