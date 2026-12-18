@@ -56,7 +56,7 @@ Model downloads use disk space and network bandwidth. The feed and prices work w
 ## Data and boundaries
 
 - The HTTP server binds to `127.0.0.1` only. Use the printed address, not a LAN address or `localhost` alias.
-- Public data comes from `wavewarz.info` and CoinGecko. Fetches require internet access and can be delayed, rate-limited, or unavailable; stale results are marked.
+- Public data comes from `wavewarz.info` and CoinGecko. Fetches require internet access and can be delayed, rate-limited, or unavailable; last-known results stay marked stale with a short classified error, and failed URLs retry sooner than a successful refresh.
 - Optional recap requests send bounded public battle facts to local Ollama. There are no wallet transactions, secrets, automatic posts, or cloud AI credentials.
 - A public leaderboard match is not wallet ownership verification. Quick battles contain song titles; event and round winners must remain distinct.
 
