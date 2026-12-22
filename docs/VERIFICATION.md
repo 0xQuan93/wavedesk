@@ -4,7 +4,7 @@ Verified locally on Linux with Python 3.12.3:
 
 - All standard-library backend tests passed, including live loopback HTTP requests, static routes, Host/Origin protection, stale cache retention, classified upstream errors, shorter failure retry TTL, search/prices stale envelopes, optional AI failure, local AI readiness probe (ready / model-missing / unreachable), early recap refusal when Ollama is unavailable, and deterministic recap/draft generation.
 - `python3 server.py --check` passed without networking; `node --check web/app.js` passed.
-- Started on a separate test port, checked `/health`, confirmed `GET /summary` includes `localAI`, and stopped cleanly (exit 0).
+- Started on a separate test port, checked `/health`, confirmed `GET /summary` includes `localAI`, and stopped cleanly (exit 0). A regression test covers `GET /summary` re-reading recap state after a blocking readiness probe so a concurrent generation start is not reported as idle.
 
 Earlier (2026-09-17) on Linux with Python 3.14.7 and headless Chromium: browser interface rendered at 720×1000 and 390×844 with public battle/event rows and CoinGecko prices; no horizontal clipping observed.
 

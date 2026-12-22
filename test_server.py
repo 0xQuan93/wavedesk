@@ -219,6 +219,19 @@ class WaveTests(unittest.TestCase):
         self.assertEqual(payload['status'], 'idle')
         self.assertEqual(payload['localAI'], readiness)
 
+    def test_summary_payload_rereads_after_blocking_probe(self):
+        readiness = {'status': 'ready', 'model': 'configured', 'detail': 'ok', 'checkedAt': 'now'}
+
+        def probe_then_start(**_kwargs):
+            with server.LOCK:
+                server.SUMMARY.update(status='running', error='', localAI=readiness)
+            return readiness
+
+        with patch.object(server, 'probe_local_ai', side_effect=probe_then_start):
+            payload = server.summary_payload()
+        self.assertEqual(payload['status'], 'running')
+        self.assertEqual(payload['localAI'], readiness)
+
     def test_profile_does_not_guess_from_partial_handle(self):
         def fake(url, ttl):
             return {'data': {'artists': [{'name':'0xQuanFan'}]}, 'fetchedAt': None, 'stale': False, 'error': ''}

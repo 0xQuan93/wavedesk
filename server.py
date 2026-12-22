@@ -322,12 +322,17 @@ def start_summary():
         return copy.deepcopy(SUMMARY)
 
 def summary_payload():
+    # Probe may block on loopback I/O. Snapshot SUMMARY first only to decide
+    # whether a probe is needed, then re-read after the probe so a concurrent
+    # POST /summary cannot be hidden behind a stale idle GET.
+    with LOCK:
+        snapshot = copy.deepcopy(SUMMARY)
+        needs_probe = snapshot.get('status') != 'running' or 'localAI' not in snapshot
+    local_ai = probe_local_ai() if needs_probe else snapshot.get('localAI')
     with LOCK:
         value = copy.deepcopy(SUMMARY)
-    if value.get('status') != 'running':
-        value['localAI'] = probe_local_ai()
-    elif 'localAI' not in value:
-        value['localAI'] = probe_local_ai()
+    if 'localAI' not in value or value.get('status') != 'running':
+        value['localAI'] = local_ai
     return value
 
 class Handler(BaseHTTPRequestHandler):
