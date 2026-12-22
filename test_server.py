@@ -13,6 +13,10 @@ import server
 class WaveTests(unittest.TestCase):
     def setUp(self):
         server.CACHE.clear()
+        server.AI_PROBE.update(attempt=0.0, value=None)
+        with server.LOCK:
+            server.SUMMARY.clear()
+            server.SUMMARY.update(status='idle', text='', error='')
 
     def test_null_winner_never_inferred_from_pool(self):
         row = {'artist1': {'name': 'A', 'poolSol': 100}, 'artist2': {'name': 'B', 'poolSol': 1},
@@ -142,6 +146,91 @@ class WaveTests(unittest.TestCase):
             opener.return_value.open.side_effect = OSError('offline')
             with self.assertRaisesRegex(ValueError, 'feed and prices still work'):
                 server.local_recap({'model': 'test'})
+
+    def test_model_installed_matches_exact_and_untagged_base(self):
+        models = [{'name': 'qwen3.5:4b'}, {'name': 'llama3.2:latest'}]
+        self.assertTrue(server.model_installed(models, 'qwen3.5:4b'))
+        self.assertTrue(server.model_installed(models, 'qwen3.5'))
+        self.assertFalse(server.model_installed(models, 'qwen3.5:7b'))
+        self.assertFalse(server.model_installed(models, 'missing'))
+        self.assertFalse(server.model_installed([], 'qwen3.5:4b'))
+
+    def test_probe_local_ai_classifies_ready_missing_and_unreachable(self):
+        class FakeResponse:
+            def __init__(self, payload):
+                self._raw = json.dumps(payload).encode()
+            def read(self, _n):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        with patch.object(server, 'MODEL', 'qwen3.5:4b'), \
+             patch.object(server.urllib.request, 'build_opener') as opener:
+            opener.return_value.open.return_value = FakeResponse(
+                {'models': [{'name': 'qwen3.5:4b'}]})
+            ready = server.probe_local_ai(force=True)
+        self.assertEqual(ready['status'], 'ready')
+        self.assertIn('ready', ready['detail'].lower())
+
+        server.AI_PROBE.update(attempt=0.0, value=None)
+        with patch.object(server, 'MODEL', 'qwen3.5:4b'), \
+             patch.object(server.urllib.request, 'build_opener') as opener:
+            opener.return_value.open.return_value = FakeResponse(
+                {'models': [{'name': 'other:1b'}]})
+            missing = server.probe_local_ai(force=True)
+        self.assertEqual(missing['status'], 'model-missing')
+        self.assertIn('ollama pull qwen3.5:4b', missing['detail'])
+
+        server.AI_PROBE.update(attempt=0.0, value=None)
+        with patch.object(server.urllib.request, 'build_opener') as opener:
+            opener.return_value.open.side_effect = OSError('offline')
+            down = server.probe_local_ai(force=True)
+        self.assertEqual(down['status'], 'unreachable')
+        self.assertIn('feed and prices still work', down['detail'])
+
+    def test_probe_local_ai_is_cached_briefly(self):
+        with patch.object(server.urllib.request, 'build_opener') as opener:
+            opener.return_value.open.side_effect = OSError('offline')
+            first = server.probe_local_ai(force=True)
+            second = server.probe_local_ai()
+            self.assertEqual(opener.return_value.open.call_count, 1)
+            self.assertEqual(first, second)
+
+    def test_start_summary_refuses_quickly_when_local_ai_unavailable(self):
+        readiness = {'status': 'unreachable', 'model': 'test-model',
+                     'detail': 'Optional local AI unavailable. Start Ollama and install model test-model. '
+                               'The feed and prices still work.', 'checkedAt': 'now'}
+        with patch.object(server, 'probe_local_ai', return_value=readiness) as probe, \
+             patch.object(server.threading, 'Thread') as thread:
+            payload = server.start_summary()
+        probe.assert_called_once_with(force=True)
+        thread.assert_not_called()
+        self.assertEqual(payload['status'], 'error')
+        self.assertEqual(payload['error'], readiness['detail'])
+        self.assertEqual(payload['localAI']['status'], 'unreachable')
+        self.assertFalse(server.SUMMARY_LOCK.locked())
+
+    def test_summary_payload_includes_local_ai_readiness(self):
+        readiness = {'status': 'ready', 'model': 'configured', 'detail': 'ok', 'checkedAt': 'now'}
+        with patch.object(server, 'probe_local_ai', return_value=readiness):
+            payload = server.summary_payload()
+        self.assertEqual(payload['status'], 'idle')
+        self.assertEqual(payload['localAI'], readiness)
+
+    def test_summary_payload_rereads_after_blocking_probe(self):
+        readiness = {'status': 'ready', 'model': 'configured', 'detail': 'ok', 'checkedAt': 'now'}
+
+        def probe_then_start(**_kwargs):
+            with server.LOCK:
+                server.SUMMARY.update(status='running', error='', localAI=readiness)
+            return readiness
+
+        with patch.object(server, 'probe_local_ai', side_effect=probe_then_start):
+            payload = server.summary_payload()
+        self.assertEqual(payload['status'], 'running')
+        self.assertEqual(payload['localAI'], readiness)
 
     def test_profile_does_not_guess_from_partial_handle(self):
         def fake(url, ttl):

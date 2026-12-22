@@ -15,6 +15,8 @@ Default base URL: `http://127.0.0.1:8992`. A different `--port` changes the base
 
 `POST /summary` does not publish anything. Poll `GET /summary` until `status` is `ready` or `error`; `idle` means no generation has started, and `running` means work is still in progress. Repeated requests while generation is running do not start parallel recaps.
 
+`GET /summary` includes a `localAI` object from a short loopback probe of Ollama (`status`: `ready`, `model-missing`, or `unreachable`; plus `model`, `detail`, and `checkedAt`). The probe is cached for about 30 seconds and does not start generation. `POST /summary` rechecks before starting work: if local AI is not ready, it returns HTTP 202 with `status: error` and the same honest `detail` instead of waiting on a long generation timeout. Missing Ollama never affects `/wave` or `/prices`.
+
 The `/wave` response includes `battles`, `events`, `profile`, `handle`, `profileNote`, timestamps, `stale`, and upstream `errors`. Prices return a cache envelope with `data`, `fetchedAt`, `stale`, and `error`; a successful local HTTP response does not imply fresh upstream data. Search returns `coins`, `error`, `stale`, and `fetchedAt`.
 
 Cache intervals are approximately 60 seconds for battles/events, 120 seconds for prices, and 300 seconds for artists/search. After an upstream failure, WaveDesk keeps any last-known payload, marks it `stale`, stores a short classified `error` (timeout, unreachable, rate-limited, HTTP status, invalid JSON), and retries that URL after about 15 seconds instead of waiting the full success TTL. Render the stale/error state and source timestamp alongside it.
