@@ -18,7 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PORT = 8992
 HANDLE = ''
 WEB_ROOT = Path(__file__).resolve().with_name('web')
-OLLAMA = 'http://127.0.0.1:11434/api/chat'
+OLLAMA_HOST = 'http://127.0.0.1:11434'
+OLLAMA = OLLAMA_HOST + '/api/chat'
 WAVE = 'https://wavewarz.info/api/public/'
 GECKO = 'https://api.coingecko.com/api/v3/'
 MODEL = 'qwen3.5:4b'
@@ -27,6 +28,8 @@ LOCK = threading.RLock()
 FETCH_LOCK = threading.Lock()
 SUMMARY_LOCK = threading.Lock()
 SUMMARY = {'status': 'idle', 'text': '', 'error': ''}
+AI_PROBE = {'attempt': 0.0, 'value': None}
+AI_PROBE_TTL = 30
 
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat()
@@ -192,13 +195,72 @@ def x_drafts(content):
     posts = [f'({i+1}/{len(chunks)}) {text}' if len(chunks) > 1 else text for i, text in enumerate(chunks)]
     return [{'text': text, 'url': 'https://x.com/intent/tweet?' + urllib.parse.urlencode({'text': text})} for text in posts]
 
-def local_recap(payload):
+def _ollama_opener():
     # Explicit direct loopback transport; never send recap facts through a proxy.
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def model_installed(models, wanted):
+    """True when Ollama lists the configured model name (exact or untagged base)."""
+    wanted = str(wanted or '').strip()
+    if not wanted:
+        return False
+    names = []
+    for row in models or []:
+        if not isinstance(row, dict):
+            continue
+        name = row.get('name') or row.get('model')
+        if isinstance(name, str) and name:
+            names.append(name)
+    if wanted in names:
+        return True
+    if ':' not in wanted:
+        prefix = wanted + ':'
+        return any(name == wanted or name.startswith(prefix) for name in names)
+    return False
+
+def probe_local_ai(force=False, timeout=2):
+    """Short loopback check: is Ollama up, and is MODEL installed? Cached briefly."""
+    stamp = time.monotonic()
+    with LOCK:
+        hit = AI_PROBE['value']
+        if not force and hit is not None and stamp - AI_PROBE['attempt'] < AI_PROBE_TTL:
+            return copy.deepcopy(hit)
+    result = {'status': 'unreachable', 'model': MODEL, 'detail': '', 'checkedAt': now()}
+    try:
+        request = urllib.request.Request(
+            OLLAMA_HOST + '/api/tags',
+            headers={'User-Agent': 'WaveDesk/1.0', 'Accept': 'application/json'})
+        with _ollama_opener().open(request, timeout=timeout) as response:
+            raw = response.read(2_000_001)
+        if len(raw) > 2_000_000:
+            raise ValueError('Local model catalog too large')
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError('Unexpected local model catalog')
+        models = payload.get('models', [])
+        if not isinstance(models, list):
+            raise ValueError('Unexpected local model catalog')
+        if model_installed(models, MODEL):
+            result.update(status='ready',
+                          detail=f'Local model {MODEL} is ready. Review drafts before posting.')
+        else:
+            result.update(status='model-missing',
+                          detail=(f'Ollama is running, but model {MODEL} is not installed. '
+                                  f'Try: ollama pull {MODEL}. The feed and prices still work.'))
+    except Exception:
+        result.update(status='unreachable',
+                      detail=(f'Optional local AI unavailable. Start Ollama and install model {MODEL}. '
+                              'The feed and prices still work.'))
+    with LOCK:
+        AI_PROBE['attempt'] = time.monotonic()
+        AI_PROBE['value'] = result
+        return copy.deepcopy(result)
+
+def local_recap(payload):
     request = urllib.request.Request(OLLAMA, data=json.dumps(payload).encode(),
                                      headers={'Content-Type': 'application/json'})
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(request, timeout=180) as response:
+        with _ollama_opener().open(request, timeout=180) as response:
             raw = response.read(2_000_001)
         if len(raw) > 2_000_000:
             raise ValueError('Local model response too large')
@@ -246,11 +308,27 @@ def summary_worker():
 
 def start_summary():
     if SUMMARY_LOCK.acquire(blocking=False):
-        with LOCK:
-            SUMMARY.update(status='running', error='')
-        threading.Thread(target=summary_worker, daemon=True).start()
+        readiness = probe_local_ai(force=True)
+        if readiness['status'] != 'ready':
+            with LOCK:
+                SUMMARY.update(status='error', text='', error=readiness['detail'],
+                               localAI=readiness, drafts=[], sources=None)
+            SUMMARY_LOCK.release()
+        else:
+            with LOCK:
+                SUMMARY.update(status='running', error='', localAI=readiness)
+            threading.Thread(target=summary_worker, daemon=True).start()
     with LOCK:
         return copy.deepcopy(SUMMARY)
+
+def summary_payload():
+    with LOCK:
+        value = copy.deepcopy(SUMMARY)
+    if value.get('status') != 'running':
+        value['localAI'] = probe_local_ai()
+    elif 'localAI' not in value:
+        value['localAI'] = probe_local_ai()
+    return value
 
 class Handler(BaseHTTPRequestHandler):
     def handle(self):
@@ -306,8 +384,10 @@ class Handler(BaseHTTPRequestHandler):
             elif uri.path == '/prices': value = prices(query.get('ids', ['solana,ethereum'])[0])
             elif uri.path == '/search': value = search(query.get('q', [''])[0])
             elif uri.path == '/summary':
-                with LOCK: value = copy.deepcopy(SUMMARY)
-            elif uri.path == '/health': value = {'ok': True, 'model': MODEL, 'handle': HANDLE, 'localAI': 'optional', 'port': self.server.server_port}
+                value = summary_payload()
+            elif uri.path == '/health':
+                value = {'ok': True, 'model': MODEL, 'handle': HANDLE, 'localAI': 'optional',
+                         'port': self.server.server_port}
             else: return self.send_json({'error': 'Not found'}, 404)
             self.send_json(value)
         except (BrokenPipeError, ConnectionResetError):

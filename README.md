@@ -51,7 +51,7 @@ Recaps use Ollama at `http://127.0.0.1:11434` and default to `qwen3.5:4b`. With 
 ollama pull qwen3.5:4b
 ```
 
-Model downloads use disk space and network bandwidth. The feed and prices work without Ollama. Choose another installed chat model with `--model MODEL_NAME`; model compatibility and recap quality still need checking. Generation is on demand and may take several minutes on a CPU. Recaps can be wrong: review the source results and drafts before using them. Opening an X draft lets you review it on X; WaveDesk does not publish it.
+Model downloads use disk space and network bandwidth. The feed and prices work without Ollama. Choose another installed chat model with `--model MODEL_NAME`; model compatibility and recap quality still need checking. The Local recap tab reports whether Ollama is reachable and whether the configured model is installed before you wait on generation; if either is missing, WaveDesk says so immediately instead of hanging on a long timeout. Generation is on demand and may take several minutes on a CPU. Recaps can be wrong: review the source results and drafts before using them. Opening an X draft lets you review it on X; WaveDesk does not publish it.
 
 ## Data and boundaries
 
