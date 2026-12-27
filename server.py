@@ -195,9 +195,13 @@ def x_drafts(content):
     posts = [f'({i+1}/{len(chunks)}) {text}' if len(chunks) > 1 else text for i, text in enumerate(chunks)]
     return [{'text': text, 'url': 'https://x.com/intent/tweet?' + urllib.parse.urlencode({'text': text})} for text in posts]
 
-def _ollama_opener():
-    # Explicit direct loopback transport; never send recap facts through a proxy.
+def _loopback_opener():
+    # Explicit direct loopback transport; never send recap facts or status probes through a proxy.
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _ollama_opener():
+    return _loopback_opener()
 
 def model_installed(models, wanted):
     """True when Ollama lists the configured model name (exact or untagged base)."""
@@ -423,12 +427,12 @@ def health_payload(port):
 
 
 def probe_running_desk(port, timeout=1.0):
-    """Ask whether WaveDesk already answers /health on loopback. Never kills a listener."""
+    """Ask whether WaveDesk already answers /health on loopback. Direct connection; never uses a proxy or kills a listener."""
     url = f'http://127.0.0.1:{port}/health'
     try:
         request = urllib.request.Request(
             url, headers={'User-Agent': 'WaveDesk/1.0', 'Accept': 'application/json'})
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _loopback_opener().open(request, timeout=timeout) as response:
             raw = response.read(65_536)
         payload = json.loads(raw)
         if isinstance(payload, dict) and payload.get('ok') is True and payload.get('app') == 'WaveDesk':

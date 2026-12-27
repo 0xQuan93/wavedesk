@@ -2,7 +2,7 @@
 
 Verified locally on Linux with Python 3.12.3:
 
-- All standard-library backend tests passed, including live loopback HTTP requests, static routes, Host/Origin protection, stale cache retention, classified upstream errors, shorter failure retry TTL, search/prices stale envelopes, optional AI failure, local AI readiness probe (ready / model-missing / unreachable), early recap refusal when Ollama is unavailable, deterministic recap/draft generation, `/health` WaveDesk identity with unchecked `localAI`, `--status` / busy-port already-running detection (and refusal to treat foreign HTTP as WaveDesk).
+- All standard-library backend tests passed, including live loopback HTTP requests, static routes, Host/Origin protection, stale cache retention, classified upstream errors, shorter failure retry TTL, search/prices stale envelopes, optional AI failure, local AI readiness probe (ready / model-missing / unreachable), early recap refusal when Ollama is unavailable, deterministic recap/draft generation, `/health` WaveDesk identity with unchecked `localAI`, `--status` / busy-port already-running detection (and refusal to treat foreign HTTP as WaveDesk), including that `--status` still identifies a live desk when `http_proxy` is set.
 - `python3 server.py --check` passed without networking; `node --check web/app.js` passed.
 - Started on a separate test port, checked `/health` (`app: WaveDesk`), confirmed `--status` exit 0 against that port and exit 1 against a free port, and stopped cleanly (exit 0).
 

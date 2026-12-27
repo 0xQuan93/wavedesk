@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import threading
 import tempfile
@@ -195,6 +196,44 @@ class WaveTests(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             thread.join()
+
+    def test_probe_running_desk_ignores_http_proxy(self):
+        class Proxy(server.BaseHTTPRequestHandler):
+            hits = 0
+
+            def do_GET(self):
+                type(self).hits += 1
+                self.send_response(502)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        proxy = server.ThreadingHTTPServer(('127.0.0.1', 0), Proxy)
+        proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        proxy_thread.start()
+        httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        proxy_url = f'http://127.0.0.1:{proxy.server_port}'
+        env = {
+            'http_proxy': proxy_url, 'HTTP_PROXY': proxy_url,
+            'https_proxy': proxy_url, 'HTTPS_PROXY': proxy_url,
+            'no_proxy': '', 'NO_PROXY': '',
+        }
+        try:
+            with patch.dict(os.environ, env, clear=False):
+                found = server.probe_running_desk(httpd.server_port)
+            self.assertTrue(found['running'])
+            self.assertEqual(found['health']['app'], 'WaveDesk')
+            self.assertEqual(Proxy.hits, 0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join()
+            proxy.shutdown()
+            proxy.server_close()
+            proxy_thread.join()
 
     def test_status_cli_and_busy_port_message(self):
         httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
