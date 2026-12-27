@@ -6,7 +6,7 @@ Default base URL: `http://127.0.0.1:8992`. A different `--port` changes the base
 | --- | --- | --- |
 | GET | `/` | Browser interface |
 | GET | `/index.html`, `/app.js`, `/style.css` | Bundled browser interface assets |
-| GET | `/health` | Server health and configuration information |
+| GET | `/health` | Server health and configuration (`app` is `WaveDesk`, plus model/handle/port and last-known `localAI` probe or `unchecked`) |
 | GET | `/wave` | Normalized public battle/event feed and optional artist match |
 | GET | `/prices?ids=solana,ethereum` | Cached USD prices, 24-hour changes and source update times |
 | GET | `/search?q=solana` | Bounded CoinGecko search results |
@@ -14,6 +14,8 @@ Default base URL: `http://127.0.0.1:8992`. A different `--port` changes the base
 | POST | `/summary` | Request on-demand local recap generation; returns HTTP 202 |
 
 `POST /summary` does not publish anything. Poll `GET /summary` until `status` is `ready` or `error`; `idle` means no generation has started, and `running` means work is still in progress. Repeated requests while generation is running do not start parallel recaps.
+
+`GET /health` is the adapter-friendly liveness check: it identifies this process as WaveDesk (`app`), reports the configured model/handle/port, and includes the last cached `localAI` readiness object when a probe has already run (otherwise `localAI.status` is `unchecked`). It does not contact WaveWarZ, CoinGecko, or Ollama. CLI `python3 server.py --status --port N` probes that loopback health URL and exits 0 only when WaveDesk answers; a busy port that is not WaveDesk must not be killed.
 
 `GET /summary` includes a `localAI` object from a short loopback probe of Ollama (`status`: `ready`, `model-missing`, or `unreachable`; plus `model`, `detail`, and `checkedAt`). The probe is cached for about 30 seconds and does not start generation. `POST /summary` rechecks before starting work: if local AI is not ready, it returns HTTP 202 with `status: error` and the same honest `detail` instead of waiting on a long generation timeout. Missing Ollama never affects `/wave` or `/prices`.
 
