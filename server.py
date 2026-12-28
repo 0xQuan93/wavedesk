@@ -195,9 +195,13 @@ def x_drafts(content):
     posts = [f'({i+1}/{len(chunks)}) {text}' if len(chunks) > 1 else text for i, text in enumerate(chunks)]
     return [{'text': text, 'url': 'https://x.com/intent/tweet?' + urllib.parse.urlencode({'text': text})} for text in posts]
 
-def _ollama_opener():
-    # Explicit direct loopback transport; never send recap facts through a proxy.
+def _loopback_opener():
+    # Explicit direct loopback transport; never send recap facts or status probes through a proxy.
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _ollama_opener():
+    return _loopback_opener()
 
 def model_installed(models, wanted):
     """True when Ollama lists the configured model name (exact or untagged base)."""
@@ -391,8 +395,7 @@ class Handler(BaseHTTPRequestHandler):
             elif uri.path == '/summary':
                 value = summary_payload()
             elif uri.path == '/health':
-                value = {'ok': True, 'model': MODEL, 'handle': HANDLE, 'localAI': 'optional',
-                         'port': self.server.server_port}
+                value = health_payload(self.server.server_port)
             else: return self.send_json({'error': 'Not found'}, 404)
             self.send_json(value)
         except (BrokenPipeError, ConnectionResetError):
@@ -412,6 +415,39 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+def health_payload(port):
+    """Loopback health for adapters: identify this process without contacting upstreams."""
+    with LOCK:
+        local_ai = copy.deepcopy(AI_PROBE['value']) if AI_PROBE['value'] is not None else {
+            'status': 'unchecked', 'model': MODEL,
+            'detail': 'Optional local AI not probed yet. Feed and prices do not need it.',
+            'checkedAt': None}
+    return {'ok': True, 'app': 'WaveDesk', 'model': MODEL, 'handle': HANDLE,
+            'localAI': local_ai, 'port': port}
+
+
+def probe_running_desk(port, timeout=1.0):
+    """Ask whether WaveDesk already answers /health on loopback. Direct connection; never uses a proxy or kills a listener."""
+    url = f'http://127.0.0.1:{port}/health'
+    try:
+        request = urllib.request.Request(
+            url, headers={'User-Agent': 'WaveDesk/1.0', 'Accept': 'application/json'})
+        with _loopback_opener().open(request, timeout=timeout) as response:
+            raw = response.read(65_536)
+        payload = json.loads(raw)
+        if isinstance(payload, dict) and payload.get('ok') is True and payload.get('app') == 'WaveDesk':
+            return {'running': True, 'url': f'http://127.0.0.1:{port}/', 'health': payload,
+                    'detail': f'WaveDesk is already serving http://127.0.0.1:{port}/'}
+        return {'running': False, 'url': f'http://127.0.0.1:{port}/',
+                'health': payload if isinstance(payload, dict) else None,
+                'detail': (f'Port {port} answered HTTP but is not WaveDesk. '
+                           'Do not stop an unrelated listener; choose --port.')}
+    except Exception as exc:
+        reason = str(exc).strip() or type(exc).__name__
+        return {'running': False, 'url': f'http://127.0.0.1:{port}/', 'health': None,
+                'detail': f'No WaveDesk response on 127.0.0.1:{port} ({reason[:160]}).'}
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description='WaveDesk: portable local WaveWarZ dashboard (Python 3.10+).')
     parser.add_argument('--port', type=int, default=PORT, help='loopback port (default: 8992)')
@@ -419,6 +455,8 @@ def parse_args(argv=None):
     parser.add_argument('--model', default=MODEL, help='optional local Ollama model (default: qwen3.5:4b)')
     parser.add_argument('--open', action='store_true', help='open the dashboard in your default browser')
     parser.add_argument('--check', action='store_true', help='check local configuration without networking')
+    parser.add_argument('--status', action='store_true',
+                        help='probe whether WaveDesk is already running on --port (loopback only)')
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error('--port must be between 1 and 65535')
@@ -442,13 +480,24 @@ def main(argv=None):
                           'handle': HANDLE, 'model': MODEL, 'missingAssets': missing,
                           'localAI': 'optional; not contacted', 'network': 'not contacted'}, indent=2))
         return 1 if missing else 0
+    if args.status:
+        status = probe_running_desk(PORT)
+        print(json.dumps({'ok': status['running'], 'port': PORT, **status}, indent=2))
+        return 0 if status['running'] else 1
     if missing:
         print('WaveDesk: web assets missing: ' + ', '.join(missing), file=sys.stderr)
         return 1
     try:
         httpd = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
     except OSError as exc:
-        print(f'WaveDesk could not listen on 127.0.0.1:{PORT}: {exc}. Try --port with another port.', file=sys.stderr)
+        status = probe_running_desk(PORT)
+        if status['running']:
+            print(f"WaveDesk is already running at {status['url']}. "
+                  'Reuse that desk or stop it with Ctrl+C in its terminal; do not kill an unknown process.',
+                  file=sys.stderr)
+        else:
+            print(f'WaveDesk could not listen on 127.0.0.1:{PORT}: {exc}. '
+                  f"{status['detail']} Try --port with another port.", file=sys.stderr)
         return 1
     url = f'http://127.0.0.1:{httpd.server_port}/'
     print(f'WaveDesk: {url} (Ctrl+C to stop)', flush=True)

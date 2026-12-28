@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import threading
 import tempfile
@@ -140,6 +141,134 @@ class WaveTests(unittest.TestCase):
             with patch.object(server, 'WEB_ROOT', root), contextlib.redirect_stdout(output):
                 self.assertEqual(server.main(['--check']), 0)
             self.assertEqual(json.loads(output.getvalue())['network'], 'not contacted')
+
+    def test_health_identifies_wavedesk_without_probing_ollama(self):
+        payload = server.health_payload(8992)
+        self.assertTrue(payload['ok'])
+        self.assertEqual(payload['app'], 'WaveDesk')
+        self.assertEqual(payload['port'], 8992)
+        self.assertEqual(payload['localAI']['status'], 'unchecked')
+        self.assertIn('not probed', payload['localAI']['detail'].lower())
+        server.AI_PROBE['value'] = {'status': 'ready', 'model': 'x', 'detail': 'ok', 'checkedAt': 'now'}
+        self.assertEqual(server.health_payload(1)['localAI']['status'], 'ready')
+
+    def test_probe_running_desk_detects_live_wavedesk(self):
+        httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            found = server.probe_running_desk(httpd.server_port)
+            self.assertTrue(found['running'])
+            self.assertEqual(found['health']['app'], 'WaveDesk')
+            self.assertEqual(found['health']['port'], httpd.server_port)
+            self.assertIn('already serving', found['detail'])
+            missing = server.probe_running_desk(httpd.server_port + 277)
+            self.assertFalse(missing['running'])
+            self.assertIsNone(missing['health'])
+            self.assertIn('No WaveDesk response', missing['detail'])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join()
+
+    def test_probe_running_desk_rejects_foreign_http(self):
+        class Foreign(server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"ok": true, "app": "other"}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), Foreign)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = server.probe_running_desk(httpd.server_port)
+            self.assertFalse(result['running'])
+            self.assertEqual(result['health']['app'], 'other')
+            self.assertIn('not WaveDesk', result['detail'])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join()
+
+    def test_probe_running_desk_ignores_http_proxy(self):
+        class Proxy(server.BaseHTTPRequestHandler):
+            hits = 0
+
+            def do_GET(self):
+                type(self).hits += 1
+                self.send_response(502)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        proxy = server.ThreadingHTTPServer(('127.0.0.1', 0), Proxy)
+        proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        proxy_thread.start()
+        httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        proxy_url = f'http://127.0.0.1:{proxy.server_port}'
+        env = {
+            'http_proxy': proxy_url, 'HTTP_PROXY': proxy_url,
+            'https_proxy': proxy_url, 'HTTPS_PROXY': proxy_url,
+            'no_proxy': '', 'NO_PROXY': '',
+        }
+        try:
+            with patch.dict(os.environ, env, clear=False):
+                found = server.probe_running_desk(httpd.server_port)
+            self.assertTrue(found['running'])
+            self.assertEqual(found['health']['app'], 'WaveDesk')
+            self.assertEqual(Proxy.hits, 0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join()
+            proxy.shutdown()
+            proxy.server_close()
+            proxy_thread.join()
+
+    def test_status_cli_and_busy_port_message(self):
+        httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        port = httpd.server_port
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = server.main(['--status', '--port', str(port)])
+            payload = json.loads(out.getvalue())
+            self.assertEqual(code, 0)
+            self.assertTrue(payload['running'])
+            self.assertEqual(payload['health']['app'], 'WaveDesk')
+
+            err = io.StringIO()
+            with tempfile.TemporaryDirectory() as tmp, patch.object(server, 'WEB_ROOT', Path(tmp)), \
+                 patch.object(server, 'ThreadingHTTPServer', side_effect=OSError('Address already in use')), \
+                 contextlib.redirect_stderr(err):
+                for name in ('index.html', 'app.js', 'style.css'):
+                    Path(tmp, name).write_text('asset')
+                code = server.main(['--port', str(port)])
+            self.assertEqual(code, 1)
+            self.assertIn('already running', err.getvalue())
+            self.assertIn(f'127.0.0.1:{port}', err.getvalue())
+            self.assertIn('do not kill an unknown process', err.getvalue())
+
+            quiet = io.StringIO()
+            with contextlib.redirect_stdout(quiet):
+                self.assertEqual(server.main(['--status', '--port', str(port + 311)]), 1)
+            self.assertFalse(json.loads(quiet.getvalue())['running'])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join()
 
     def test_local_ai_failure_is_optional_and_clear(self):
         with patch.object(server.urllib.request, 'build_opener') as opener:
@@ -304,7 +433,10 @@ class WaveTests(unittest.TestCase):
         base = 'http://127.0.0.1:' + str(httpd.server_port)
         try:
             with urllib.request.urlopen(base + '/health') as res:
-                self.assertEqual(json.load(res)['port'], httpd.server_port)
+                health = json.load(res)
+                self.assertEqual(health['port'], httpd.server_port)
+                self.assertEqual(health['app'], 'WaveDesk')
+                self.assertEqual(health['localAI']['status'], 'unchecked')
             for headers in ({'Origin': 'https://evil.example'}, {'Host': 'evil.example'},
                             {'Sec-Fetch-Site': 'cross-site'}, {'Sec-Fetch-Site': 'same-site'}):
                 for method in ('GET', 'POST'):
