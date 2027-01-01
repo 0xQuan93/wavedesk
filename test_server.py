@@ -260,6 +260,7 @@ class WaveTests(unittest.TestCase):
             self.assertIn('already running', err.getvalue())
             self.assertIn(f'127.0.0.1:{port}', err.getvalue())
             self.assertIn('do not kill an unknown process', err.getvalue())
+            self.assertIn('--stop', err.getvalue())
 
             quiet = io.StringIO()
             with contextlib.redirect_stdout(quiet):
@@ -269,6 +270,96 @@ class WaveTests(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             thread.join()
+
+    def test_open_reuses_already_running_desk(self):
+        httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        port = httpd.server_port
+        try:
+            out = io.StringIO()
+            with tempfile.TemporaryDirectory() as tmp, patch.object(server, 'WEB_ROOT', Path(tmp)), \
+                 patch.object(server, 'ThreadingHTTPServer', side_effect=OSError('Address already in use')), \
+                 patch.object(server.webbrowser, 'open') as open_browser, \
+                 contextlib.redirect_stdout(out):
+                for name in ('index.html', 'app.js', 'style.css'):
+                    Path(tmp, name).write_text('asset')
+                code = server.main(['--open', '--port', str(port)])
+            self.assertEqual(code, 0)
+            open_browser.assert_called_once_with(f'http://127.0.0.1:{port}/')
+            self.assertIn('already running', out.getvalue())
+            self.assertIn('Opening the existing desk', out.getvalue())
+            self.assertTrue(server.probe_running_desk(port)['running'])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join()
+
+    def test_stop_shuts_down_confirmed_wavedesk_only(self):
+        httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        port = httpd.server_port
+        try:
+            self.assertTrue(server.probe_running_desk(port)['running'])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = server.main(['--stop', '--port', str(port)])
+            payload = json.loads(out.getvalue())
+            self.assertEqual(code, 0)
+            self.assertTrue(payload['stopped'])
+            self.assertFalse(payload['running'])
+            self.assertIn('stopped', payload['detail'].lower())
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+            self.assertFalse(server.probe_running_desk(port)['running'])
+        finally:
+            if thread.is_alive():
+                httpd.shutdown()
+                thread.join(timeout=2)
+            httpd.server_close()
+
+        class Foreign(server.BaseHTTPRequestHandler):
+            hits = 0
+
+            def do_POST(self):
+                type(self).hits += 1
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self):
+                body = b'{"ok": true, "app": "other"}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        foreign = server.ThreadingHTTPServer(('127.0.0.1', 0), Foreign)
+        foreign_thread = threading.Thread(target=foreign.serve_forever, daemon=True)
+        foreign_thread.start()
+        try:
+            refused = server.request_shutdown(foreign.server_port)
+            self.assertFalse(refused['stopped'])
+            self.assertIn('not WaveDesk', refused['detail'])
+            self.assertEqual(Foreign.hits, 0)
+            missing = io.StringIO()
+            with contextlib.redirect_stdout(missing):
+                self.assertEqual(server.main(['--stop', '--port', str(foreign.server_port + 401)]), 1)
+            self.assertFalse(json.loads(missing.getvalue())['stopped'])
+        finally:
+            foreign.shutdown()
+            foreign.server_close()
+            foreign_thread.join()
+
+    def test_cli_exclusive_lifecycle_flags(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            server.parse_args(['--status', '--stop'])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            server.parse_args(['--check', '--status'])
 
     def test_local_ai_failure_is_optional_and_clear(self):
         with patch.object(server.urllib.request, 'build_opener') as opener:
@@ -450,6 +541,14 @@ class WaveTests(unittest.TestCase):
                     req = urllib.request.Request(base + '/summary', data=b'', headers=headers)
                     with urllib.request.urlopen(req) as res:
                         self.assertEqual(res.status, 202)
+            for headers in ({'Origin': 'https://evil.example'}, {'Host': 'evil.example'},
+                            {'Sec-Fetch-Site': 'cross-site'}):
+                req = urllib.request.Request(base + '/shutdown', data=b'', headers=headers)
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    urllib.request.urlopen(req)
+                self.assertEqual(error.exception.code, 403)
+                error.exception.close()
+            self.assertTrue(server.probe_running_desk(httpd.server_port)['running'])
             with tempfile.TemporaryDirectory() as tmp, patch.object(server, 'WEB_ROOT', Path(tmp)):
                 for name, mime in (('index.html', 'text/html'), ('app.js', 'text/javascript'), ('style.css', 'text/css')):
                     Path(tmp, name).write_text('test asset')

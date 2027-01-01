@@ -33,7 +33,7 @@ python3 server.py --open --port 8992 --handle YOUR_HANDLE --model qwen3.5:4b
 python3 server.py --help
 ```
 
-`--handle` selects an optional public artist name/handle match; it does not connect a wallet or establish identity. Choose another `--port` if 8992 is busy and use that port in the browser URL. `--check` checks local configuration and assets without networking, then exits; it does not test upstream APIs or Ollama availability. `--status` probes loopback only to see whether WaveDesk is already serving that port (exit 0 if yes); if the port is busy with something else, keep that process and pick another `--port`. Starting on a busy port that already hosts WaveDesk prints the existing URL instead of asking you to kill an unknown listener.
+`--handle` selects an optional public artist name/handle match; it does not connect a wallet or establish identity. Choose another `--port` if 8992 is busy and use that port in the browser URL. `--check` checks local configuration and assets without networking, then exits; it does not test upstream APIs or Ollama availability. `--status` probes loopback only to see whether WaveDesk is already serving that port (exit 0 if yes); if the port is busy with something else, keep that process and pick another `--port`. Starting on a busy port that already hosts WaveDesk prints the existing URL instead of asking you to kill an unknown listener. With `--open`, that case opens the existing desk in your browser and exits successfully. `--stop` asks a confirmed WaveDesk on that port to shut down over loopback; it never kills by PID and refuses foreign listeners. Ctrl+C in the server terminal still works.
 
 ## Give it to your agent
 
