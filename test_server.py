@@ -355,6 +355,73 @@ class WaveTests(unittest.TestCase):
             foreign.server_close()
             foreign_thread.join()
 
+    def test_shutdown_sends_response_before_stopping_server(self):
+        order = []
+        orig_send = server.Handler.send_json
+
+        def tracking_send(handler, value, status=200):
+            if isinstance(value, dict) and value.get('stopping') is True:
+                order.append('send')
+            return orig_send(handler, value, status)
+
+        httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        orig_shutdown = httpd.shutdown
+
+        def tracking_shutdown():
+            order.append('shutdown')
+            return orig_shutdown()
+
+        httpd.shutdown = tracking_shutdown
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch.object(server.Handler, 'send_json', tracking_send):
+                result = server.request_shutdown(httpd.server_port)
+            self.assertTrue(result['stopped'])
+            self.assertEqual(order[:2], ['send', 'shutdown'])
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+        finally:
+            if thread.is_alive():
+                orig_shutdown()
+                thread.join(timeout=2)
+            httpd.server_close()
+
+    def test_request_shutdown_treats_truncated_response_as_stopped_if_health_gone(self):
+        httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        port = httpd.server_port
+        real_open = server._loopback_opener
+
+        class TruncatingOpener:
+            def __init__(self):
+                self._inner = real_open()
+
+            def open(self, request, timeout=None):
+                url = request.full_url if hasattr(request, 'full_url') else request.get_full_url()
+                response = self._inner.open(request, timeout=timeout)
+                if str(url).endswith('/shutdown'):
+                    # Consume the real shutdown, then pretend the client saw a truncated body.
+                    try:
+                        response.read()
+                    finally:
+                        response.close()
+                    raise ConnectionResetError('truncated shutdown response')
+                return response
+
+        try:
+            with patch.object(server, '_loopback_opener', return_value=TruncatingOpener()):
+                result = server.request_shutdown(port)
+            self.assertTrue(result['stopped'])
+            self.assertFalse(result['running'])
+            thread.join(timeout=2)
+        finally:
+            if thread.is_alive():
+                httpd.shutdown()
+                thread.join(timeout=2)
+            httpd.server_close()
+
     def test_cli_exclusive_lifecycle_flags(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             server.parse_args(['--status', '--stop'])

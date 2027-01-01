@@ -412,12 +412,19 @@ class Handler(BaseHTTPRequestHandler):
         if uri.path == '/summary':
             return self.send_json(start_summary(), 202)
         if uri.path == '/shutdown':
-            # Reply first; shut down from another thread so this response can finish.
-            threading.Thread(target=self.server.shutdown, daemon=True).start()
-            return self.send_json({
+            # Write and flush the JSON first. Starting shutdown before the response
+            # can let serve_forever() return and the process exit while this daemon
+            # request thread is still sending, which made --stop intermittently fail.
+            self.send_json({
                 'ok': True, 'app': 'WaveDesk', 'stopping': True,
                 'port': self.server.server_port,
                 'detail': f'WaveDesk on 127.0.0.1:{self.server.server_port} is stopping.'})
+            try:
+                self.wfile.flush()
+            except OSError:
+                pass
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
         return self.send_json({'error': 'Not found'}, 404)
 
     def log_message(self, format, *args):
@@ -473,26 +480,37 @@ def request_shutdown(port, timeout=2.0):
         payload = json.loads(raw)
         if not (isinstance(payload, dict) and payload.get('ok') is True
                 and payload.get('app') == 'WaveDesk' and payload.get('stopping') is True):
-            return {'stopped': False, 'running': True, 'url': status['url'], 'health': status.get('health'),
-                    'detail': (f'Port {port} rejected a WaveDesk shutdown request. '
-                               'Do not kill an unknown process; use Ctrl+C in its terminal.')}
+            if not _wait_until_desk_gone(port, timeout):
+                return {'stopped': False, 'running': True, 'url': status['url'], 'health': status.get('health'),
+                        'detail': (f'Port {port} rejected a WaveDesk shutdown request. '
+                                   'Do not kill an unknown process; use Ctrl+C in its terminal.')}
+            return {'stopped': True, 'running': False, 'url': status['url'], 'health': None,
+                    'detail': f'WaveDesk stopped on 127.0.0.1:{port}.'}
     except Exception as exc:
+        # A truncated shutdown response can still mean the desk exited. Recheck health
+        # before reporting failure, and never kill a remaining listener by PID.
+        if _wait_until_desk_gone(port, timeout):
+            return {'stopped': True, 'running': False, 'url': status['url'], 'health': None,
+                    'detail': f'WaveDesk stopped on 127.0.0.1:{port}.'}
         reason = str(exc).strip() or type(exc).__name__
         return {'stopped': False, 'running': True, 'url': status['url'], 'health': status.get('health'),
                 'detail': f'Shutdown request failed on 127.0.0.1:{port} ({reason[:160]}).'}
-    deadline = time.monotonic() + max(timeout, 0.5)
-    while time.monotonic() < deadline:
-        if not probe_running_desk(port, timeout=0.4)['running']:
-            return {'stopped': True, 'running': False, 'url': status['url'], 'health': None,
-                    'detail': f'WaveDesk stopped on 127.0.0.1:{port}.'}
-        time.sleep(0.05)
-    still = probe_running_desk(port, timeout=0.4)
-    if still['running']:
+    if not _wait_until_desk_gone(port, timeout):
+        still = probe_running_desk(port, timeout=0.4)
         return {'stopped': False, 'running': True, 'url': status['url'], 'health': still.get('health'),
                 'detail': (f'WaveDesk on 127.0.0.1:{port} accepted shutdown but is still answering. '
                            'Use Ctrl+C in its terminal; do not kill an unknown process.')}
     return {'stopped': True, 'running': False, 'url': status['url'], 'health': None,
             'detail': f'WaveDesk stopped on 127.0.0.1:{port}.'}
+
+
+def _wait_until_desk_gone(port, timeout):
+    deadline = time.monotonic() + max(timeout, 0.5)
+    while time.monotonic() < deadline:
+        if not probe_running_desk(port, timeout=0.4)['running']:
+            return True
+        time.sleep(0.05)
+    return not probe_running_desk(port, timeout=0.4)['running']
 
 
 def parse_args(argv=None):
