@@ -408,9 +408,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed():
             return self.send_json({'error': 'Forbidden host or origin'}, 403)
-        if self.path != '/summary':
-            return self.send_json({'error': 'Not found'}, 404)
-        self.send_json(start_summary(), 202)
+        uri = urllib.parse.urlsplit(self.path)
+        if uri.path == '/summary':
+            return self.send_json(start_summary(), 202)
+        if uri.path == '/shutdown':
+            # Write and flush the JSON first. Starting shutdown before the response
+            # can let serve_forever() return and the process exit while this daemon
+            # request thread is still sending, which made --stop intermittently fail.
+            self.send_json({
+                'ok': True, 'app': 'WaveDesk', 'stopping': True,
+                'port': self.server.server_port,
+                'detail': f'WaveDesk on 127.0.0.1:{self.server.server_port} is stopping.'})
+            try:
+                self.wfile.flush()
+            except OSError:
+                pass
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+        return self.send_json({'error': 'Not found'}, 404)
 
     def log_message(self, format, *args):
         pass
@@ -448,18 +463,75 @@ def probe_running_desk(port, timeout=1.0):
                 'detail': f'No WaveDesk response on 127.0.0.1:{port} ({reason[:160]}).'}
 
 
+def request_shutdown(port, timeout=2.0):
+    """Ask a confirmed WaveDesk to stop via POST /shutdown. Never kills by PID; refuses foreign listeners."""
+    status = probe_running_desk(port, timeout=min(timeout, 1.0))
+    if not status['running']:
+        return {'stopped': False, 'running': False, 'url': status['url'], 'health': status.get('health'),
+                'detail': status['detail']}
+    url = f'http://127.0.0.1:{port}/shutdown'
+    try:
+        request = urllib.request.Request(
+            url, data=b'', method='POST',
+            headers={'User-Agent': 'WaveDesk/1.0', 'Accept': 'application/json',
+                     'Content-Type': 'application/json'})
+        with _loopback_opener().open(request, timeout=timeout) as response:
+            raw = response.read(65_536)
+        payload = json.loads(raw)
+        if not (isinstance(payload, dict) and payload.get('ok') is True
+                and payload.get('app') == 'WaveDesk' and payload.get('stopping') is True):
+            if not _wait_until_desk_gone(port, timeout):
+                return {'stopped': False, 'running': True, 'url': status['url'], 'health': status.get('health'),
+                        'detail': (f'Port {port} rejected a WaveDesk shutdown request. '
+                                   'Do not kill an unknown process; use Ctrl+C in its terminal.')}
+            return {'stopped': True, 'running': False, 'url': status['url'], 'health': None,
+                    'detail': f'WaveDesk stopped on 127.0.0.1:{port}.'}
+    except Exception as exc:
+        # A truncated shutdown response can still mean the desk exited. Recheck health
+        # before reporting failure, and never kill a remaining listener by PID.
+        if _wait_until_desk_gone(port, timeout):
+            return {'stopped': True, 'running': False, 'url': status['url'], 'health': None,
+                    'detail': f'WaveDesk stopped on 127.0.0.1:{port}.'}
+        reason = str(exc).strip() or type(exc).__name__
+        return {'stopped': False, 'running': True, 'url': status['url'], 'health': status.get('health'),
+                'detail': f'Shutdown request failed on 127.0.0.1:{port} ({reason[:160]}).'}
+    if not _wait_until_desk_gone(port, timeout):
+        still = probe_running_desk(port, timeout=0.4)
+        return {'stopped': False, 'running': True, 'url': status['url'], 'health': still.get('health'),
+                'detail': (f'WaveDesk on 127.0.0.1:{port} accepted shutdown but is still answering. '
+                           'Use Ctrl+C in its terminal; do not kill an unknown process.')}
+    return {'stopped': True, 'running': False, 'url': status['url'], 'health': None,
+            'detail': f'WaveDesk stopped on 127.0.0.1:{port}.'}
+
+
+def _wait_until_desk_gone(port, timeout):
+    deadline = time.monotonic() + max(timeout, 0.5)
+    while time.monotonic() < deadline:
+        if not probe_running_desk(port, timeout=0.4)['running']:
+            return True
+        time.sleep(0.05)
+    return not probe_running_desk(port, timeout=0.4)['running']
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description='WaveDesk: portable local WaveWarZ dashboard (Python 3.10+).')
     parser.add_argument('--port', type=int, default=PORT, help='loopback port (default: 8992)')
     parser.add_argument('--handle', default='', help='optional public artist X handle')
     parser.add_argument('--model', default=MODEL, help='optional local Ollama model (default: qwen3.5:4b)')
-    parser.add_argument('--open', action='store_true', help='open the dashboard in your default browser')
+    parser.add_argument('--open', action='store_true',
+                        help='open the dashboard in your default browser (reuses a live desk on --port)')
     parser.add_argument('--check', action='store_true', help='check local configuration without networking')
     parser.add_argument('--status', action='store_true',
                         help='probe whether WaveDesk is already running on --port (loopback only)')
+    parser.add_argument('--stop', action='store_true',
+                        help='ask a confirmed WaveDesk on --port to shut down (loopback only; never kills by PID)')
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error('--port must be between 1 and 65535')
+    exclusive = [flag for flag, on in (('--check', args.check), ('--status', args.status),
+                                       ('--stop', args.stop)) if on]
+    if len(exclusive) > 1:
+        parser.error('use only one of ' + ', '.join(exclusive))
     if args.handle:
         handle = x_handle(args.handle)
         if not handle:
@@ -484,6 +556,10 @@ def main(argv=None):
         status = probe_running_desk(PORT)
         print(json.dumps({'ok': status['running'], 'port': PORT, **status}, indent=2))
         return 0 if status['running'] else 1
+    if args.stop:
+        result = request_shutdown(PORT)
+        print(json.dumps({'ok': result['stopped'], 'port': PORT, **result}, indent=2))
+        return 0 if result['stopped'] else 1
     if missing:
         print('WaveDesk: web assets missing: ' + ', '.join(missing), file=sys.stderr)
         return 1
@@ -492,15 +568,21 @@ def main(argv=None):
     except OSError as exc:
         status = probe_running_desk(PORT)
         if status['running']:
-            print(f"WaveDesk is already running at {status['url']}. "
-                  'Reuse that desk or stop it with Ctrl+C in its terminal; do not kill an unknown process.',
-                  file=sys.stderr)
-        else:
-            print(f'WaveDesk could not listen on 127.0.0.1:{PORT}: {exc}. '
-                  f"{status['detail']} Try --port with another port.", file=sys.stderr)
+            message = (f"WaveDesk is already running at {status['url']}. "
+                       'Reuse that desk, stop it with Ctrl+C in its terminal or '
+                       f'`python3 server.py --stop --port {PORT}`, '
+                       'and do not kill an unknown process.')
+            if args.open:
+                print(message + ' Opening the existing desk.', flush=True)
+                webbrowser.open(status['url'])
+                return 0
+            print(message, file=sys.stderr)
+            return 1
+        print(f'WaveDesk could not listen on 127.0.0.1:{PORT}: {exc}. '
+              f"{status['detail']} Try --port with another port.", file=sys.stderr)
         return 1
     url = f'http://127.0.0.1:{httpd.server_port}/'
-    print(f'WaveDesk: {url} (Ctrl+C to stop)', flush=True)
+    print(f'WaveDesk: {url} (Ctrl+C or: python3 server.py --stop --port {httpd.server_port})', flush=True)
     if args.open:
         webbrowser.open(url)
     try:
